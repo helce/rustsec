@@ -1,9 +1,18 @@
 //! The configuration file
 
-use std::{path::PathBuf, str::FromStr};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
-use rustsec::{Error, ErrorKind, WarningKind, advisory, report};
+use rustsec::{WarningKind, advisory, report};
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    commands::AuditCommand,
+    error::{Error, ErrorKind},
+};
 
 /// `cargo audit` configuration:
 ///
@@ -34,6 +43,132 @@ pub struct AuditConfig {
 }
 
 impl AuditConfig {
+    /// Load `audit.toml` (if it exists), overriding it with command-line arguments
+    pub fn load(cli: &AuditCommand) -> Result<Self, Error> {
+        // Check if the config files exist, and if one does not, ignore it.
+        //
+        // The current project's `.cargo` configuration directory takes precedence
+        // over the current user's home directory configuration. When both exist,
+        // every `Option` the project file leaves unset is taken from the home file.
+
+        let mut home_config = None;
+        if let Ok(home) = home::cargo_home() {
+            let path = home.join(CONFIG_FILE);
+            if path.exists() {
+                home_config = Some(path);
+            }
+        };
+
+        let project_config = PathBuf::from("./.cargo").join(CONFIG_FILE);
+        let project_config = project_config.exists().then_some(project_config);
+
+        let (project, home) = match (project_config, home_config) {
+            (Some(project), Some(home)) => (project, home),
+            (Some(path), None) | (None, Some(path)) => {
+                let mut config = Self::from_file(&path)?;
+                config.apply(cli)?;
+                return Ok(config);
+            }
+            (None, None) => {
+                let mut config = Self::default();
+                config.apply(cli)?;
+                return Ok(config);
+            }
+        };
+
+        let mut config = Self::from_file(&project)?;
+        let home = Self::from_file(&home)?;
+        if config.database.path.is_none() {
+            config.database.path = home.database.path;
+        }
+        if config.database.url.is_none() {
+            config.database.url = home.database.url;
+        }
+        if config.advisories.informational_warnings.is_none() {
+            config.advisories.informational_warnings = home.advisories.informational_warnings;
+        }
+        if config.advisories.severity_threshold.is_none() {
+            config.advisories.severity_threshold = home.advisories.severity_threshold;
+        }
+        if config.target.arch.is_none() {
+            config.target.arch = home.target.arch;
+        }
+        if config.target.os.is_none() {
+            config.target.os = home.target.os;
+        }
+
+        config.apply(cli)?;
+        Ok(config)
+    }
+
+    /// Read and parse one `audit.toml` file.
+    fn from_file(path: &Path) -> Result<Self, Error> {
+        let toml_string = fs::read_to_string(path).map_err(|e| {
+            ErrorKind::Config.context(format!("couldn't read {}: {e}", path.display()))
+        })?;
+        toml::from_str(&toml_string).map_err(|e| ErrorKind::Parse.context(e))
+    }
+
+    /// Apply overrides from CLI options
+    pub fn apply(&mut self, cli: &AuditCommand) -> Result<(), Error> {
+        if let Some(db) = &cli.db {
+            self.database.path = Some(db.into());
+        }
+
+        for advisory_id in &cli.ignore {
+            self.advisories.ignore.push(
+                advisory_id
+                    .parse()
+                    .map_err(|e| ErrorKind::Parse.context(e))?,
+            );
+        }
+
+        if let Some(warn) = cli.warn_unused_ignores {
+            self.advisories.warn_unused_ignores = warn;
+        }
+
+        self.database.fetch &= !cli.no_fetch;
+        self.database.stale |= cli.stale;
+
+        if !cli.target_arch.is_empty() {
+            self.target.arch = Some(FilterList::Many(cli.target_arch.clone()));
+        }
+
+        if !cli.target_os.is_empty() {
+            self.target.os = Some(FilterList::Many(cli.target_os.clone()));
+        }
+
+        if let Some(url) = &cli.url {
+            self.database.url = Some(url.clone())
+        }
+
+        for kind in &cli.deny {
+            if *kind == DenyOption::Warnings {
+                self.output.deny = DenyOption::all();
+            } else {
+                self.output.deny.push(*kind);
+            }
+        }
+
+        self.output.quiet |= cli.quiet;
+        if cli.quiet {
+            self.output.show_tree = false;
+        }
+
+        // Handle output format (--json flag takes precedence for backward compatibility)
+        if cli.output_json {
+            self.output.format = OutputFormat::Json;
+        } else if let Some(format) = cli.output_format {
+            self.output.format = format;
+        }
+
+        if cli.no_yanked {
+            self.yanked.enabled = false;
+        }
+
+        Ok(())
+    }
+
     /// Get audit report settings from the configuration
     pub fn report_settings(&self) -> report::Settings {
         let mut settings = report::Settings {
@@ -141,6 +276,7 @@ pub struct DatabaseConfig {
     pub fetch: bool,
 
     /// Allow a stale advisory database? (i.e. one which hasn't been updated in 90 days)
+    #[serde(default)]
     pub stale: bool,
 }
 
@@ -184,6 +320,7 @@ pub struct OutputConfig {
     pub format: OutputFormat,
 
     /// Enable quiet mode
+    #[serde(default)]
     pub quiet: bool,
 
     /// Show inverse dependency trees along with advisories (default: true)
@@ -267,10 +404,7 @@ impl FromStr for DenyOption {
             "unmaintained" => Ok(Self::Unmaintained),
             "unsound" => Ok(Self::Unsound),
             "yanked" => Ok(Self::Yanked),
-            other => Err(Error::new(
-                ErrorKind::Parse,
-                format!("invalid deny option: {other}"),
-            )),
+            other => Err(ErrorKind::Parse.context(format!("invalid deny option: {other}"))),
         }
     }
 }
@@ -300,10 +434,7 @@ impl FromStr for OutputFormat {
             "json" => Ok(Self::Json),
             "sarif" => Ok(Self::Sarif),
             "terminal" => Ok(Self::Terminal),
-            other => Err(Error::new(
-                ErrorKind::Parse,
-                format!("invalid output format: {other}"),
-            )),
+            other => Err(ErrorKind::Parse.context(format!("invalid output format: {other}"))),
         }
     }
 }
@@ -382,3 +513,8 @@ impl Default for YankedConfig {
 fn default_true() -> bool {
     true
 }
+
+/// Name of the configuration file
+///
+/// This file allows setting some default auditing options.
+const CONFIG_FILE: &str = "audit.toml";

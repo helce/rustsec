@@ -29,7 +29,12 @@ pub struct Dependency {
 impl Dependency {
     /// Does the given [`Package`] exactly match this `Dependency`?
     pub fn matches(&self, package: &Package) -> bool {
-        self.name == package.name && self.version == package.version
+        self.name == package.name
+            && self.version == package.version
+            && match (&self.source, &package.source) {
+                (Some(source), Some(other)) => source.matches(other),
+                (source, other) => source == other,
+            }
     }
 }
 
