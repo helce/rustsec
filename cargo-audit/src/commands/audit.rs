@@ -7,31 +7,29 @@ use std::{
     process::exit,
 };
 
-use abscissa_core::{
-    FrameworkError, FrameworkErrorKind, config::Override, error::Context, terminal::ColorChoice,
-};
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::{
     auditor::Auditor,
     config::{AuditConfig, DenyOption, FilterList, OutputFormat},
-    error::display_err_with_source,
+    error::{Error, ErrorKind, display_err_with_source},
     lockfile,
     prelude::*,
+    terminal::ColorChoice,
 };
 
 #[cfg(feature = "fix")]
 mod fix;
+#[cfg(feature = "fix")]
+use fix::FixCommand;
 
 #[cfg(feature = "binary-scanning")]
 mod binary_scanning;
-
 #[cfg(feature = "binary-scanning")]
-use self::binary_scanning::BinCommand;
-#[cfg(feature = "fix")]
-use self::fix::FixCommand;
-#[cfg(any(feature = "fix", feature = "binary-scanning"))]
-use clap::Subcommand;
+use binary_scanning::BinCommand;
+
+mod update_db;
+use update_db::UpdateDbCommand;
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 #[value(rename_all = "kebab-case")] // If you change this, remember to update `fmt::Display` impl.
@@ -66,11 +64,10 @@ impl fmt::Display for Color {
 }
 
 /// The `cargo audit` subcommand
-#[derive(Command, Clone, Default, Debug, Parser)]
+#[derive(Clone, Default, Debug, Parser)]
 #[command(version)]
 pub struct AuditCommand {
     /// Optional subcommand (used for `cargo audit fix` and `cargo audit bin`)
-    #[cfg(any(feature = "fix", feature = "binary-scanning"))]
     #[command(subcommand)]
     subcommand: Option<AuditSubcommand>,
 
@@ -170,13 +167,16 @@ pub struct AuditCommand {
 }
 
 /// Subcommands of `cargo audit`
-#[cfg(any(feature = "fix", feature = "binary-scanning"))]
-#[derive(Subcommand, Clone, Debug, Runnable)]
+#[derive(Subcommand, Clone, Debug)]
 pub(super) enum AuditSubcommand {
     /// `cargo audit fix` subcommand
     #[cfg(feature = "fix")]
     #[command(about = "automatically upgrade vulnerable dependencies")]
     Fix(FixCommand),
+
+    /// `cargo audit update-db` subcommand
+    #[command(about = "update the advisory database")]
+    UpdateDb(UpdateDbCommand),
 
     /// `cargo audit bin` subcommand
     #[cfg(feature = "binary-scanning")]
@@ -207,10 +207,9 @@ impl AuditCommand {
             },
         }
     }
-}
 
-impl Override<AuditConfig> for AuditCommand {
-    fn override_config(&self, config: AuditConfig) -> Result<AuditConfig, FrameworkError> {
+    /// Override loaded config with explicit command-line arguments
+    pub fn override_config(&self, config: AuditConfig) -> Result<AuditConfig, Error> {
         let mut config = config;
         if let Some(db) = &self.db {
             config.database.path = Some(db.into());
@@ -220,7 +219,7 @@ impl Override<AuditConfig> for AuditCommand {
             config.advisories.ignore.push(
                 advisory_id
                     .parse()
-                    .map_err(|e| Context::new(FrameworkErrorKind::ParseError, Some(Box::new(e))))?,
+                    .map_err(|e| ErrorKind::Parse.context(e))?,
             );
         }
 
@@ -265,20 +264,25 @@ impl Override<AuditConfig> for AuditCommand {
 
         Ok(config)
     }
-}
 
-impl Runnable for AuditCommand {
-    fn run(&self) {
-        #[cfg(feature = "fix")]
-        if let Some(AuditSubcommand::Fix(fix)) = &self.subcommand {
-            fix.run();
-            exit(0)
-        }
-
-        #[cfg(feature = "binary-scanning")]
-        if let Some(AuditSubcommand::Bin(bin)) = &self.subcommand {
-            bin.run();
-            exit(0)
+    /// Run the `cargo audit` subcommand with the given configuration
+    pub fn run(&self, config: &AuditConfig) {
+        match &self.subcommand {
+            #[cfg(feature = "binary-scanning")]
+            Some(AuditSubcommand::Bin(bin)) => {
+                bin.run(config);
+                exit(0);
+            }
+            #[cfg(feature = "fix")]
+            Some(AuditSubcommand::Fix(fix)) => {
+                fix.run(config);
+                exit(0);
+            }
+            Some(AuditSubcommand::UpdateDb(update_db)) => {
+                update_db.run(config);
+                exit(0);
+            }
+            None => {}
         }
 
         let maybe_path = self.file.as_deref();
@@ -288,7 +292,7 @@ impl Runnable for AuditCommand {
             status_err!("{}", display_err_with_source(&e));
             exit(2);
         });
-        let mut auditor = self.auditor();
+        let mut auditor = Auditor::new(config);
         let report = auditor.audit_lockfile(&path);
         match report {
             Ok(report) => {
@@ -302,13 +306,6 @@ impl Runnable for AuditCommand {
                 exit(2);
             }
         };
-    }
-}
-
-impl AuditCommand {
-    /// Initialize `Auditor`
-    pub(crate) fn auditor(&self) -> Auditor {
-        Auditor::new(&APP.config())
     }
 }
 

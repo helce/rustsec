@@ -4,8 +4,8 @@ use alloc::borrow::ToOwned;
 
 use core::{fmt, str::FromStr};
 
+use crate::Error;
 use crate::v3::{Metric, MetricType};
-use crate::{Error, Result};
 
 /// Remediation Level (RL) - CVSS v3.1 Temporal Metric Group
 /// > The Remediation Level of a vulnerability is an important factor for
@@ -75,14 +75,14 @@ impl fmt::Display for RemediationLevel {
 impl FromStr for RemediationLevel {
     type Err = Error;
 
-    fn from_str(s: &str) -> Result<Self> {
+    fn from_str(s: &str) -> Result<Self, Error> {
         match s {
             "X" => Ok(Self::NotDefined),
             "U" => Ok(Self::Unavailable),
             "W" => Ok(Self::Workaround),
             "T" => Ok(Self::TemporaryFix),
             "O" => Ok(Self::OfficialFix),
-            _ => Err(Error::InvalidMetric {
+            _ => Err(Error::InvalidMetricV3 {
                 metric_type: Self::TYPE,
                 value: s.to_owned(),
             }),

@@ -221,14 +221,54 @@ impl Linter {
                         }
                     }
                     "url" => {
-                        if let Some(url) = value.as_str()
-                            && !url.starts_with("https://")
-                        {
+                        let Some(url) = value.as_str() else {
+                            continue;
+                        };
+
+                        if !url.starts_with("https://") {
                             self.errors.push(Error {
                                 kind: ErrorKind::value("url", value.to_string()),
                                 section: Some("advisory"),
                                 message: Some("URL must start with https://".into()),
                             });
+                        }
+
+                        // The GHSA URL can be derived from the alias, so it is redundant here
+                        for alias in &self.advisory.metadata.aliases {
+                            if alias.is_ghsa() && url.contains(alias.as_str()) {
+                                self.errors.push(Error {
+                                    kind: ErrorKind::value("url", value.to_string()),
+                                    section: Some("advisory"),
+                                    message: Some(
+                                        format!("URL refers to GHSA alias {alias}; refer to an issue, PR or commit instead").into(),
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    "references" => {
+                        let Some(references) = value.as_array() else {
+                            continue;
+                        };
+
+                        // GHSA URLs can be derived from the alias, so they are redundant here
+                        for reference in references {
+                            let Some(url) = reference.as_str() else {
+                                continue;
+                            };
+
+                            for alias in &self.advisory.metadata.aliases {
+                                if alias.is_ghsa() && url.contains(alias.as_str()) {
+                                    self.errors.push(Error {
+                                        kind: ErrorKind::value("references", reference.to_string()),
+                                        section: Some("advisory"),
+                                        message: Some(
+                                            format!("reference to GHSA alias {alias} is redundant")
+                                                .into(),
+                                        ),
+                                    });
+                                }
+                            }
                         }
                     }
                     "date" => {
@@ -272,8 +312,8 @@ impl Linter {
                             }
                         }
                     }
-                    "aliases" | "cvss" | "keywords" | "package" | "references" | "related"
-                    | "title" | "withdrawn" | "description" | "expect-deleted" => (),
+                    "aliases" | "cvss" | "keywords" | "package" | "related" | "title"
+                    | "withdrawn" | "description" | "expect-deleted" => (),
                     _ => self.errors.push(Error {
                         kind: ErrorKind::key(key),
                         section: Some("advisory"),

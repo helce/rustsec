@@ -3,8 +3,8 @@
 use alloc::borrow::ToOwned;
 use core::{fmt, str::FromStr};
 
+use crate::Error;
 use crate::v3::{Metric, MetricType};
-use crate::{Error, Result};
 
 /// Attack Vector (AV) - CVSS v3.1 Base Metric Group
 ///
@@ -102,13 +102,13 @@ impl fmt::Display for AttackVector {
 impl FromStr for AttackVector {
     type Err = Error;
 
-    fn from_str(s: &str) -> Result<Self> {
+    fn from_str(s: &str) -> Result<Self, Error> {
         match s {
             "P" => Ok(Self::Physical),
             "L" => Ok(Self::Local),
             "A" => Ok(Self::Adjacent),
             "N" => Ok(Self::Network),
-            _ => Err(Error::InvalidMetric {
+            _ => Err(Error::InvalidMetricV3 {
                 metric_type: Self::TYPE,
                 value: s.to_owned(),
             }),

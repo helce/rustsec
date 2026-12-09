@@ -4,8 +4,8 @@ use alloc::borrow::ToOwned;
 
 use core::{fmt, str::FromStr};
 
+use crate::Error;
 use crate::v3::{Metric, MetricType};
-use crate::{Error, Result};
 
 /// Exploit Code Maturity (E) - CVSS v3.1 Temporal Metric Group
 /// > This metric measures the likelihood of the vulnerability being attacked,
@@ -80,14 +80,14 @@ impl fmt::Display for ExploitCodeMaturity {
 impl FromStr for ExploitCodeMaturity {
     type Err = Error;
 
-    fn from_str(s: &str) -> Result<Self> {
+    fn from_str(s: &str) -> Result<Self, Error> {
         match s {
             "X" => Ok(Self::NotDefined),
             "H" => Ok(Self::High),
             "F" => Ok(Self::Functional),
             "P" => Ok(Self::ProofOfConcept),
             "U" => Ok(Self::Unproven),
-            _ => Err(Error::InvalidMetric {
+            _ => Err(Error::InvalidMetricV3 {
                 metric_type: Self::TYPE,
                 value: s.to_owned(),
             }),
