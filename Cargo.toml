@@ -15,20 +15,20 @@ members = [
 [workspace.dependencies]
 abscissa_core = "0.9"
 askama = { version = "0.16", default-features = false, features = ["derive", "std", "urlencode"] }
-atom_syndication = "0.12"
 auditable-info = "0.10"
 auditable-serde = "0.9"
 binfarce = "0.2"
 cargo-lock = { version = "11", path = "./cargo-lock" }
 clap = "4"
-comrak = { version = "0.59", default-features = false }
+comrak = { version = "1", default-features = false }
 cvss = { version = "3.0", path = "./cvss" }
 display-error-chain = "0.2.0"
 fs-err = "3"
 gix = { version = "0.90", default-features = false, features = ["max-performance", "revision", "sha1", "worktree-mutation"] }
 home = "0.5"
-jiff = { version = "0.2", default-features = false }
-object = { version = "0.40", default-features = false, features = ["read", "wasm"] }
+instant-feeds = "0.1"
+jiff = { version = "1", default-features = false }
+object = { version = "0.41", default-features = false, features = ["read", "wasm"] }
 once_cell = "1.15.0"
 petgraph = "0.8.2"
 platforms = { version = "4", path = "./platforms" }
@@ -49,7 +49,6 @@ toml = "1.0"
 toml_edit = "0.25"
 tracing-subscriber = { version = "0.3", default-features = false }
 url = "2"
-xml = "1"
 
 [patch.crates-io]
 cargo-lock = { path = "./cargo-lock" }

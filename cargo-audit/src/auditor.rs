@@ -1,19 +1,18 @@
 //! Core auditing functionality
 
-use crate::config::DatabaseConfig;
-use crate::{
-    config::AuditConfig, error::display_err_with_source, prelude::*, presenter::Presenter,
-};
-use rustsec::registry::CachedIndex;
-use rustsec::{Error, ErrorKind, Lockfile, Warning, WarningKind, report};
-
-use rustsec::binary_scanning::BinaryFormat;
-
 use std::{
     io::{self, Read},
     path::Path,
-    process::exit,
     time::Duration,
+};
+
+use rustsec::registry::CachedIndex;
+use rustsec::{Collection, binary_scanning::BinaryFormat, database::Query};
+use rustsec::{Error, ErrorKind, Lockfile, Warning, WarningKind, report};
+
+use crate::config::DatabaseConfig;
+use crate::{
+    config::AuditConfig, error::display_err_with_source, prelude::*, presenter::Presenter,
 };
 
 // TODO: make configurable
@@ -36,6 +35,9 @@ pub struct Auditor {
     /// Audit report settings
     report_settings: report::Settings,
 
+    /// Warn about ignore entries no longer needed by the audited lockfile
+    warn_unused_ignores: bool,
+
     /// Binary scanning configuration (max input size)
     #[cfg(feature = "binary-scanning")]
     binary_size_limit: Option<u64>,
@@ -47,22 +49,22 @@ pub struct Auditor {
 
 impl Auditor {
     /// Initialize the auditor
-    pub fn new(config: &AuditConfig) -> Self {
+    pub fn new(config: &AuditConfig) -> Result<Self, Error> {
         let advisory_db_path = config.database.path();
         let database = if config.database.fetch {
             update_db(
                 &advisory_db_path,
                 &config.database,
                 config.output.is_quiet(),
-            )
+            )?
         } else {
-            rustsec::Database::open(&advisory_db_path).unwrap_or_else(|e| {
-                status_err!(
-                    "error loading advisory database: {}",
-                    display_err_with_source(&e)
-                );
-                exit(1);
-            })
+            rustsec::Database::open(&advisory_db_path).map_err(|e| {
+                Error::with_source(
+                    ErrorKind::Repo,
+                    format!("error loading advisory db: {}", advisory_db_path.display()),
+                    e,
+                )
+            })?
         };
 
         if !config.output.is_quiet() {
@@ -137,16 +139,17 @@ impl Auditor {
             None
         };
 
-        Self {
+        Ok(Self {
             database,
             registry_index,
             presenter: Presenter::new(&config.output),
             report_settings: config.report_settings(),
+            warn_unused_ignores: config.advisories.warn_unused_ignores,
             #[cfg(feature = "binary-scanning")]
             binary_size_limit: Some(DEFAULT_MAX_BINARY_SIZE),
             #[cfg(feature = "binary-scanning")]
             audit_data_size_limit: None,
-        }
+        })
     }
 
     /// Perform an audit of a textual `Cargo.lock` file
@@ -166,11 +169,33 @@ impl Auditor {
 
         let report = self.audit(&lockfile, None, None);
 
+        if self.warn_unused_ignores {
+            self.warn_unused_ignores(&lockfile);
+        }
+
         let self_advisories = self.self_advisories();
 
         self.presenter.print_self_report(self_advisories.as_slice());
 
         report
+    }
+
+    fn warn_unused_ignores(&self, lockfile: &Lockfile) {
+        if self.report_settings.ignore.is_empty() {
+            return;
+        }
+
+        // Query with only the collection and withdrawn filters. The severity,
+        // target and informational-warning filters from `crate_scope()` are
+        // left out on purpose: they only hide advisories from the report, so
+        // an ignore they hide would still be wrongly called unused.
+        let query = Query::new().collection(Collection::Crates).withdrawn(false);
+        let affected = self.database.query_vulnerabilities(lockfile, &query);
+        for id in &self.report_settings.ignore {
+            if !affected.iter().any(|vuln| &vuln.advisory.id == id) {
+                status_warn!("ignored advisory {} is not needed for this lockfile", id);
+            }
+        }
     }
 
     #[cfg(feature = "binary-scanning")]
@@ -350,7 +375,7 @@ impl Auditor {
             ("cargo-audit", crate::VERSION),
             ("rustsec", rustsec::VERSION),
         ] {
-            let query = rustsec::database::Query::crate_scope()
+            let query = Query::crate_scope()
                 .package_name(package_name.parse().unwrap())
                 .package_version(package_version.parse().unwrap());
 
@@ -374,7 +399,11 @@ impl Auditor {
     }
 }
 
-pub(crate) fn update_db(path: &Path, config: &DatabaseConfig, quiet: bool) -> rustsec::Database {
+pub(crate) fn update_db(
+    path: &Path,
+    config: &DatabaseConfig,
+    quiet: bool,
+) -> Result<rustsec::Database, Error> {
     let url = config.url();
     if !quiet {
         status_ok!("Fetching", "advisory database from `{}`", url);
@@ -404,20 +433,20 @@ pub(crate) fn update_db(path: &Path, config: &DatabaseConfig, quiet: bool) -> ru
         );
     }
 
-    let advisory_db_repo = result.unwrap_or_else(|e| {
-        status_err!(
-            "couldn't fetch advisory database: {}",
-            display_err_with_source(&e)
-        );
-        exit(1);
-    });
+    let advisory_db_repo = result.map_err(|e| {
+        Error::with_source(
+            ErrorKind::Repo,
+            "couldn't fetch advisory database".to_owned(),
+            e,
+        )
+    })?;
 
-    rustsec::Database::load_from_repo(&advisory_db_repo).unwrap_or_else(|e| {
-        status_err!(
-            "error loading advisory database: {}",
-            display_err_with_source(&e)
-        );
-        exit(1);
+    rustsec::Database::load_from_repo(&advisory_db_repo).map_err(|e| {
+        Error::with_source(
+            ErrorKind::Repo,
+            "error loading advisory database".to_owned(),
+            e,
+        )
     })
 }
 

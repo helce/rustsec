@@ -4,7 +4,7 @@ use std::{
     fmt,
     io::{self, IsTerminal},
     path::PathBuf,
-    process::exit,
+    process::ExitCode,
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -30,38 +30,6 @@ use binary_scanning::BinCommand;
 
 mod update_db;
 use update_db::UpdateDbCommand;
-
-#[derive(Debug, Clone, Copy, Default, ValueEnum)]
-#[value(rename_all = "kebab-case")] // If you change this, remember to update `fmt::Display` impl.
-enum Color {
-    Always,
-    // TODO: Should this be also supported?
-    // AlwaysAnsi,
-    #[default]
-    Auto,
-    Never,
-}
-
-impl From<Color> for ColorChoice {
-    fn from(value: Color) -> Self {
-        match value {
-            Color::Always => Self::Always,
-            Color::Auto => Self::Auto,
-            Color::Never => Self::Never,
-        }
-    }
-}
-
-impl fmt::Display for Color {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // NOTE: This must be in sync with values genereted in ValueEnum implementation.
-        match self {
-            Self::Always => f.write_str("always"),
-            Self::Auto => f.write_str("auto"),
-            Self::Never => f.write_str("never"),
-        }
-    }
-}
 
 /// The `cargo audit` subcommand
 #[derive(Clone, Default, Debug, Parser)]
@@ -110,6 +78,17 @@ pub struct AuditCommand {
         help = "Advisory id to ignore (can be specified multiple times)"
     )]
     ignore: Vec<String>,
+
+    /// Warn about ignored advisories that no longer affect the lockfile
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        help = "warn about unused ignore entries when auditing a lockfile (default: true)"
+    )]
+    warn_unused_ignores: Option<bool>,
 
     /// Skip checking for yanked crates
     #[arg(long = "no-yanked", help = "do not check for yanked crates")]
@@ -166,30 +145,6 @@ pub struct AuditCommand {
     output_json: bool,
 }
 
-/// Subcommands of `cargo audit`
-#[derive(Subcommand, Clone, Debug)]
-pub(super) enum AuditSubcommand {
-    /// `cargo audit fix` subcommand
-    #[cfg(feature = "fix")]
-    #[command(about = "automatically upgrade vulnerable dependencies")]
-    Fix(FixCommand),
-
-    /// `cargo audit update-db` subcommand
-    #[command(about = "update the advisory database")]
-    UpdateDb(UpdateDbCommand),
-
-    /// `cargo audit bin` subcommand
-    #[cfg(feature = "binary-scanning")]
-    #[command(
-        about = "scan compiled binaries",
-        long_about = "Scan compiled binaries for known vulnerabilities.
-
-Performs a complete scan if the binary is built with 'cargo auditable'.
-If not, recovers a part of the dependency list from panic messages."
-    )]
-    Bin(BinCommand),
-}
-
 impl AuditCommand {
     /// Get the color configuration
     pub(crate) fn term_colors(&self) -> ColorChoice {
@@ -221,6 +176,10 @@ impl AuditCommand {
                     .parse()
                     .map_err(|e| ErrorKind::Parse.context(e))?,
             );
+        }
+
+        if let Some(warn) = self.warn_unused_ignores {
+            config.advisories.warn_unused_ignores = warn;
         }
 
         config.database.fetch &= !self.no_fetch;
@@ -266,21 +225,18 @@ impl AuditCommand {
     }
 
     /// Run the `cargo audit` subcommand with the given configuration
-    pub fn run(&self, config: &AuditConfig) {
+    pub fn run(&self, config: &AuditConfig) -> Result<ExitCode, Error> {
         match &self.subcommand {
             #[cfg(feature = "binary-scanning")]
             Some(AuditSubcommand::Bin(bin)) => {
-                bin.run(config);
-                exit(0);
+                return bin.run(config);
             }
             #[cfg(feature = "fix")]
             Some(AuditSubcommand::Fix(fix)) => {
-                fix.run(config);
-                exit(0);
+                return fix.run(config);
             }
             Some(AuditSubcommand::UpdateDb(update_db)) => {
-                update_db.run(config);
-                exit(0);
+                return update_db.run(config);
             }
             None => {}
         }
@@ -288,30 +244,102 @@ impl AuditCommand {
         let maybe_path = self.file.as_deref();
         // It is important to generate the lockfile before initializing the auditor,
         // otherwise we might deadlock because both need the Cargo package lock
-        let path = lockfile::locate_or_generate(maybe_path).unwrap_or_else(|e| {
-            status_err!("{}", display_err_with_source(&e));
-            exit(2);
-        });
-        let mut auditor = Auditor::new(config);
+        let path =
+            lockfile::locate_or_generate(maybe_path).map_err(|e| ErrorKind::Parse.context(e))?;
+        let mut auditor = Auditor::new(config)?;
         let report = auditor.audit_lockfile(&path);
-        match report {
-            Ok(report) => {
-                if auditor.should_exit_with_failure(&report) {
-                    exit(1);
-                }
-                exit(0);
-            }
+        Ok(match report {
+            Ok(report) => match auditor.should_exit_with_failure(&report) {
+                true => ExitCode::FAILURE,
+                false => ExitCode::SUCCESS,
+            },
             Err(e) => {
                 status_err!("{}", display_err_with_source(&e));
-                exit(2);
+                ExitCode::from(2)
             }
-        };
+        })
+    }
+}
+
+/// Subcommands of `cargo audit`
+#[derive(Subcommand, Clone, Debug)]
+pub(super) enum AuditSubcommand {
+    /// `cargo audit fix` subcommand
+    #[cfg(feature = "fix")]
+    #[command(about = "automatically upgrade vulnerable dependencies")]
+    Fix(FixCommand),
+
+    /// `cargo audit update-db` subcommand
+    #[command(about = "update the advisory database")]
+    UpdateDb(UpdateDbCommand),
+
+    /// `cargo audit bin` subcommand
+    #[cfg(feature = "binary-scanning")]
+    #[command(
+        about = "scan compiled binaries",
+        long_about = "Scan compiled binaries for known vulnerabilities.
+
+Performs a complete scan if the binary is built with 'cargo auditable'.
+If not, recovers a part of the dependency list from panic messages."
+    )]
+    Bin(BinCommand),
+}
+
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+#[value(rename_all = "kebab-case")] // If you change this, remember to update `fmt::Display` impl.
+enum Color {
+    Always,
+    // TODO: Should this be also supported?
+    // AlwaysAnsi,
+    #[default]
+    Auto,
+    Never,
+}
+
+impl From<Color> for ColorChoice {
+    fn from(value: Color) -> Self {
+        match value {
+            Color::Always => Self::Always,
+            Color::Auto => Self::Auto,
+            Color::Never => Self::Never,
+        }
+    }
+}
+
+impl fmt::Display for Color {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // NOTE: This must be in sync with values genereted in ValueEnum implementation.
+        match self {
+            Self::Always => f.write_str("always"),
+            Self::Auto => f.write_str("auto"),
+            Self::Never => f.write_str("never"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn override_dependency_trees() {
+        for show_tree in [true, false] {
+            let mut config = AuditConfig::default();
+            config.output.show_tree = show_tree;
+
+            let command = AuditCommand::default();
+            let overridden = command.override_config(config.clone()).unwrap();
+            assert_eq!(overridden.output.show_tree, show_tree);
+
+            let command = AuditCommand {
+                quiet: true,
+                ..Default::default()
+            };
+            let overridden = command.override_config(config).unwrap();
+            assert!(!overridden.output.show_tree);
+            assert!(overridden.output.quiet);
+        }
+    }
 
     /// Ensure that when the database fetch option is false in the config file
     /// that it takes precedence when the CLI --no-fetch flag is _not_ set.
